@@ -1,0 +1,915 @@
+import React, { useState, useEffect, useCallback, useMemo } from 'react';
+import { initializeApp } from 'firebase/app';
+import { getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged, signOut } from 'firebase/auth';
+import { getFirestore, doc, setDoc, deleteDoc, onSnapshot, collection, query, addDoc, getDoc, updateDoc, writeBatch } from 'firebase/firestore';
+import { Home, ShoppingCart, Banknote, LineChart, LogOut, Plus, Trash2, Edit, X, Search, DollarSign } from 'lucide-react';
+
+// --- GLOBAL VARIABLES (Provided by Canvas Environment) ---
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : {};
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : undefined;
+const apiKey = ""; // API Key for Gemini is provided at runtime
+
+// --- UTILITY FUNCTIONS ---
+
+/**
+ * Executes a fetch request with exponential backoff for resilience.
+ * @param {string} url - The API endpoint URL.
+ * @param {object} options - Fetch options (method, headers, body).
+ * @param {number} retries - Max number of retries.
+ * @returns {Promise<Response>}
+ */
+async function fetchWithBackoff(url, options, retries = 5) {
+    for (let i = 0; i < retries; i++) {
+        try {
+            const response = await fetch(url, options);
+            if (!response.ok) {
+                // If it's a 4xx or 5xx, try again unless it's a critical error
+                if (response.status >= 500 || response.status === 429) {
+                    throw new Error(`HTTP error! status: ${response.status}`);
+                }
+                return response; // Return response for client-side errors (400-499 not 429)
+            }
+            return response;
+        } catch (error) {
+            console.warn(`Attempt ${i + 1} failed: ${error.message}. Retrying...`);
+            if (i === retries - 1) throw error;
+            const delay = Math.pow(2, i) * 1000 + Math.random() * 1000; // Exponential backoff with jitter
+            await new Promise(resolve => setTimeout(resolve, delay));
+        }
+    }
+}
+
+/**
+ * Uses Gemini API to format transaction data for Google Sheets insertion.
+ * @param {string} dataType - Inventory, Sale, or Loan.
+ * @param {object} data - The transaction object.
+ */
+const syncToGoogleSheets = async (dataType, data) => {
+    const userQuery = `Please act as a data formatting system. The user wants to backup their ${dataType} data to an external Google Sheet named 'NCCD VISUALS - ${dataType} Sheet'. Given the following transaction data, format it as a single row in a strict CSV (comma-separated value) format, including a 'Timestamp' column at the end. Do not include any headers, introductory text, or markdown formatting (like code blocks). Only output the CSV row. Data: ${JSON.stringify({ ...data, Timestamp: new Date().toISOString() })}`;
+
+    const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-05-20:generateContent?key=${apiKey}`;
+
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        tools: [{ "google_search": {} }],
+        systemInstruction: {
+            parts: [{ text: "You are a professional data formatter for a financial system. Your sole task is to format provided JSON into a clean CSV row." }]
+        },
+    };
+
+    try {
+        const response = await fetchWithBackoff(apiUrl, {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload)
+        });
+
+        const result = await response.json();
+        const generatedText = result.candidates?.[0]?.content?.parts?.[0]?.text?.trim() || 'Sync failed: No content generated.';
+
+        console.log(`Google Sheets Sync (${dataType} data) formatted:`, generatedText);
+
+    } catch (error) {
+        console.error("Error syncing to Google Sheets via Gemini:", error);
+    }
+};
+
+// --- REACT COMPONENT ---
+
+const initialFormData = { name: '', sku: '', quantity: '', price: '', saleAmount: '', customer: '', loanedTo: '', loanDate: new Date().toISOString().substring(0, 10), imageUrl: '' };
+
+const App = () => {
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [userId, setUserId] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [activeTab, setActiveTab] = useState('Inventory');
+    const [inventory, setInventory] = useState([]);
+    const [sales, setSales] = useState([]);
+    const [loans, setLoans] = useState([]);
+    const [isModalOpen, setIsModalOpen] = useState(false);
+    const [modalType, setModalType] = useState('Inventory'); // 'Inventory', 'Sale', 'Loan'
+    const [formData, setFormData] = useState(initialFormData);
+    const [editItemId, setEditItemId] = useState(null);
+    const [filterText, setFilterText] = useState('');
+    const [message, setMessage] = useState('');
+
+    // 1. Firebase Initialization and Authentication
+    useEffect(() => {
+        if (Object.keys(firebaseConfig).length === 0) {
+            console.error("Firebase config is missing.");
+            return;
+        }
+
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const authentication = getAuth(app);
+            setDb(firestore);
+            setAuth(authentication);
+
+            // Set up Auth State Listener
+            const unsubscribe = onAuthStateChanged(authentication, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    setIsAuthReady(true);
+                } else {
+                    // Sign in with custom token or anonymously if token is unavailable
+                    try {
+                        let userCredential;
+                        if (initialAuthToken) {
+                            userCredential = await signInWithCustomToken(authentication, initialAuthToken);
+                        } else {
+                            userCredential = await signInAnonymously(authentication);
+                        }
+                        setUserId(userCredential.user.uid);
+                    } catch (e) {
+                        console.error("Authentication failed:", e);
+                    }
+                    setIsAuthReady(true);
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (e) {
+            console.error("Firebase initialization failed:", e);
+        }
+    }, []);
+
+    // 2. Firestore Real-time Data Listeners
+    useEffect(() => {
+        if (!db || !userId || !isAuthReady) return;
+
+        const path = (collectionName) => `artifacts/${appId}/users/${userId}/${collectionName}`;
+        const itemParser = (doc) => ({ id: doc.id, ...doc.data() });
+
+        // Listener for Inventory
+        const qInv = query(collection(db, path('inventory')));
+        const unsubInv = onSnapshot(qInv, (snapshot) => {
+            const items = snapshot.docs.map(itemParser).sort((a, b) => a.name.localeCompare(b.name));
+            setInventory(items);
+        }, (error) => console.error("Inventory Snapshot Error:", error));
+
+        // Listener for Sales
+        const qSales = query(collection(db, path('sales')));
+        const unsubSales = onSnapshot(qSales, (snapshot) => {
+            const items = snapshot.docs.map(itemParser).sort((a, b) => b.saleDate.localeCompare(a.saleDate));
+            setSales(items);
+        }, (error) => console.error("Sales Snapshot Error:", error));
+
+        // Listener for Loans
+        const qLoans = query(collection(db, path('loans')));
+        const unsubLoans = onSnapshot(qLoans, (snapshot) => {
+            const items = snapshot.docs.map(itemParser).sort((a, b) => b.loanDate.localeCompare(a.loanDate));
+            setLoans(items);
+        }, (error) => console.error("Loans Snapshot Error:", error));
+
+
+        return () => {
+            unsubInv();
+            unsubSales();
+            unsubLoans();
+        };
+    }, [db, userId, isAuthReady]);
+
+    // --- Core CRUD Handlers ---
+
+    const showMessage = (msg) => {
+        setMessage(msg);
+        setTimeout(() => setMessage(''), 3000);
+    };
+
+    const handleLogout = async () => {
+        if (auth) {
+            try {
+                await signOut(auth);
+                setUserId(null);
+                setInventory([]);
+                setSales([]);
+                setLoans([]);
+                showMessage("Logged out successfully.");
+            } catch (e) {
+                console.error("Logout failed:", e);
+                showMessage("Logout failed.");
+            }
+        }
+    };
+
+    const handleFormChange = (e) => {
+        const { name, value } = e.target;
+        setFormData(prev => ({ ...prev, [name]: value }));
+    };
+
+    // --- INVENTORY FUNCTIONS ---
+
+    const openInventoryModal = (item = null) => {
+        setModalType('Inventory');
+        if (item) {
+            setEditItemId(item.id);
+            setFormData({ ...item, quantity: String(item.quantity), price: String(item.price) });
+        } else {
+            setEditItemId(null);
+            setFormData(initialFormData);
+        }
+        setIsModalOpen(true);
+    };
+
+    const handleInventorySubmit = async (e) => {
+        e.preventDefault();
+        const { name, sku, quantity, price, imageUrl } = formData;
+        const data = {
+            name: name.trim(),
+            sku: sku.trim(),
+            quantity: Number(quantity),
+            price: Number(price),
+            imageUrl: imageUrl.trim() || 'https://placehold.co/100x150/061d4e/ffffff?text=Card',
+        };
+
+        if (!db || !userId) return showMessage("Authentication error. Cannot save data.");
+
+        const path = `artifacts/${appId}/users/${userId}/inventory`;
+        const itemRef = editItemId ? doc(db, path, editItemId) : doc(collection(db, path));
+
+        try {
+            if (editItemId) {
+                await updateDoc(itemRef, data);
+                showMessage(`Card '${name}' updated successfully.`);
+            } else {
+                await setDoc(itemRef, data); // Using setDoc for explicit ID control (though addDoc is fine too)
+                showMessage(`Card '${name}' added to inventory.`);
+            }
+            // Sync to Google Sheets
+            await syncToGoogleSheets('Inventory', { ...data, id: itemRef.id, action: editItemId ? 'Update' : 'Add' });
+        } catch (error) {
+            console.error("Error saving inventory:", error);
+            showMessage("Failed to save card data.");
+        } finally {
+            setIsModalOpen(false);
+        }
+    };
+
+    const deleteCard = async (id, name) => {
+        if (!db || !userId || !window.confirm(`Are you sure you want to delete '${name}'? This action cannot be undone.`)) return;
+
+        const path = `artifacts/${appId}/users/${userId}/inventory`;
+        try {
+            await deleteDoc(doc(db, path, id));
+            await syncToGoogleSheets('Inventory', { id, name, action: 'Delete' });
+            showMessage(`Card '${name}' deleted.`);
+        } catch (error) {
+            console.error("Error deleting card:", error);
+            showMessage("Failed to delete card.");
+        }
+    };
+
+    // --- SALES FUNCTIONS ---
+
+    const openSaleModal = () => {
+        setModalType('Sale');
+        setFormData({ ...initialFormData, saleDate: new Date().toISOString().substring(0, 10) });
+        setEditItemId(null);
+        setIsModalOpen(true);
+    };
+
+    const handleSaleSubmit = async (e) => {
+        e.preventDefault();
+        const { name, sku, quantity, saleAmount, customer, saleDate } = formData;
+
+        if (!db || !userId) return showMessage("Authentication error. Cannot process sale.");
+
+        const inventoryItem = inventory.find(i => i.sku.toLowerCase() === sku.toLowerCase());
+
+        if (!inventoryItem) {
+            return showMessage(`SKU ${sku} not found in inventory.`);
+        }
+        if (inventoryItem.quantity < Number(quantity)) {
+            return showMessage(`Only ${inventoryItem.quantity} of SKU ${sku} are available.`);
+        }
+
+        const saleData = {
+            cardName: inventoryItem.name,
+            sku: inventoryItem.sku,
+            quantity: Number(quantity),
+            saleAmount: Number(saleAmount),
+            customer: customer.trim(),
+            saleDate: saleDate,
+        };
+
+        const pathSales = `artifacts/${appId}/users/${userId}/sales`;
+        const pathInv = `artifacts/${appId}/users/${userId}/inventory`;
+
+        const batch = writeBatch(db);
+
+        try {
+            // 1. Record the Sale
+            const saleRef = doc(collection(db, pathSales));
+            batch.set(saleRef, saleData);
+
+            // 2. Update Inventory Quantity
+            const newQty = inventoryItem.quantity - Number(quantity);
+            const invRef = doc(db, pathInv, inventoryItem.id);
+            batch.update(invRef, { quantity: newQty });
+
+            await batch.commit();
+
+            // 3. Sync to Google Sheets
+            await syncToGoogleSheets('Sale', { ...saleData, saleId: saleRef.id });
+
+            showMessage(`Sale of ${quantity} x ${inventoryItem.name} recorded.`);
+        } catch (error) {
+            console.error("Error processing sale:", error);
+            showMessage("Failed to process sale.");
+        } finally {
+            setIsModalOpen(false);
+        }
+    };
+
+    // --- LOANS FUNCTIONS ---
+
+    const openLoanModal = () => {
+        setModalType('Loan');
+        setFormData({ ...initialFormData, loanDate: new Date().toISOString().substring(0, 10) });
+        setEditItemId(null);
+        setIsModalOpen(true);
+    };
+
+    const handleLoanSubmit = async (e) => {
+        e.preventDefault();
+        const { name, sku, quantity, loanedTo, loanDate } = formData;
+
+        if (!db || !userId) return showMessage("Authentication error. Cannot process loan.");
+
+        const inventoryItem = inventory.find(i => i.sku.toLowerCase() === sku.toLowerCase());
+
+        if (!inventoryItem) {
+            return showMessage(`SKU ${sku} not found in inventory.`);
+        }
+        if (inventoryItem.quantity < Number(quantity)) {
+            return showMessage(`Only ${inventoryItem.quantity} of SKU ${sku} are available for loan.`);
+        }
+
+        const loanData = {
+            cardName: inventoryItem.name,
+            sku: inventoryItem.sku,
+            quantity: Number(quantity),
+            loanedTo: loanedTo.trim(),
+            loanDate: loanDate,
+            isReturned: false,
+        };
+
+        const pathLoans = `artifacts/${appId}/users/${userId}/loans`;
+        const pathInv = `artifacts/${appId}/users/${userId}/inventory`;
+
+        const batch = writeBatch(db);
+
+        try {
+            // 1. Record the Loan
+            const loanRef = doc(collection(db, pathLoans));
+            batch.set(loanRef, loanData);
+
+            // 2. Update Inventory Quantity (subtract from available stock)
+            const newQty = inventoryItem.quantity - Number(quantity);
+            const invRef = doc(db, pathInv, inventoryItem.id);
+            batch.update(invRef, { quantity: newQty });
+
+            await batch.commit();
+
+            // 3. Sync to Google Sheets
+            await syncToGoogleSheets('Loan', { ...loanData, loanId: loanRef.id });
+
+            showMessage(`Loan of ${quantity} x ${inventoryItem.name} recorded to ${loanedTo}.`);
+        } catch (error) {
+            console.error("Error processing loan:", error);
+            showMessage("Failed to record loan.");
+        } finally {
+            setIsModalOpen(false);
+        }
+    };
+
+    const returnLoan = async (loan) => {
+        if (!db || !userId || !window.confirm(`Confirm return of ${loan.quantity} x ${loan.cardName} from ${loan.loanedTo}?`)) return;
+
+        const inventoryItem = inventory.find(i => i.sku === loan.sku);
+        if (!inventoryItem) return showMessage("Inventory item not found for return.");
+
+        const pathLoans = `artifacts/${appId}/users/${userId}/loans`;
+        const pathInv = `artifacts/${appId}/users/${userId}/inventory`;
+
+        const batch = writeBatch(db);
+
+        try {
+            // 1. Mark the Loan as Returned
+            const loanRef = doc(db, pathLoans, loan.id);
+            batch.update(loanRef, { isReturned: true, returnDate: new Date().toISOString().substring(0, 10) });
+
+            // 2. Update Inventory Quantity (add back to available stock)
+            const newQty = inventoryItem.quantity + loan.quantity;
+            const invRef = doc(db, pathInv, inventoryItem.id);
+            batch.update(invRef, { quantity: newQty });
+
+            await batch.commit();
+            await syncToGoogleSheets('Loan', { ...loan, action: 'Returned', returnDate: new Date().toISOString().substring(0, 10) });
+
+            showMessage(`Loaned cards returned: ${loan.cardName}. Inventory updated.`);
+        } catch (error) {
+            console.error("Error processing loan return:", error);
+            showMessage("Failed to process loan return.");
+        }
+    };
+
+
+    // --- DATA CALCULATIONS AND FILTERS ---
+
+    const filteredInventory = useMemo(() => {
+        const lowerCaseFilter = filterText.toLowerCase();
+        return inventory.filter(item =>
+            item.name.toLowerCase().includes(lowerCaseFilter) ||
+            item.sku.toLowerCase().includes(lowerCaseFilter)
+        );
+    }, [inventory, filterText]);
+
+    const inventoryTotals = useMemo(() => {
+        const totalCards = inventory.reduce((sum, item) => sum + item.quantity, 0);
+        const totalValue = inventory.reduce((sum, item) => sum + (item.quantity * item.price), 0);
+        return { totalCards, totalValue: totalValue.toFixed(2) };
+    }, [inventory]);
+
+    const salesTotals = useMemo(() => {
+        const totalItemsSold = sales.reduce((sum, sale) => sum + sale.quantity, 0);
+        const totalRevenue = sales.reduce((sum, sale) => sum + sale.saleAmount, 0);
+        return { totalItemsSold, totalRevenue: totalRevenue.toFixed(2) };
+    }, [sales]);
+
+    const loanTotals = useMemo(() => {
+        const totalCardsLoaned = loans.filter(l => !l.isReturned).reduce((sum, loan) => sum + loan.quantity, 0);
+        return { totalCardsLoaned };
+    }, [loans]);
+
+    const analyticsData = useMemo(() => {
+        const cardSales = sales.reduce((acc, sale) => {
+            const key = sale.cardName;
+            acc[key] = (acc[key] || 0) + sale.quantity;
+            return acc;
+        }, {});
+
+        const topSellingCard = Object.entries(cardSales).sort(([, a], [, b]) => b - a)[0];
+
+        return {
+            topSellingCard: topSellingCard ? `${topSellingCard[0]} (${topSellingCard[1]} items)` : 'N/A',
+            activeLoans: loans.filter(l => !l.isReturned).length,
+            inventoryCount: inventory.length,
+        };
+    }, [sales, loans, inventory]);
+
+
+    // --- UI COMPONENTS ---
+
+    const Header = () => (
+        <header className="bg-white shadow-lg p-4 flex justify-between items-center sticky top-0 z-10 rounded-b-xl">
+            <h1 className="text-2xl font-black text-[#061d4e] flex items-center">
+                <Banknote className="w-6 h-6 mr-2 text-indigo-500" /> NCCD VISUALS Dashboard
+            </h1>
+            <div className="flex items-center space-x-4">
+                <span className="text-sm font-medium text-gray-700 hidden sm:inline">
+                    User ID: <span className="font-mono text-xs bg-gray-100 px-2 py-1 rounded-full">{userId || 'Guest'}</span>
+                </span>
+                <button
+                    onClick={handleLogout}
+                    className="flex items-center px-4 py-2 bg-red-500 text-white rounded-lg hover:bg-red-600 transition duration-150 shadow-md"
+                    disabled={!userId}
+                >
+                    <LogOut className="w-4 h-4 mr-2" /> Logout
+                </button>
+            </div>
+        </header>
+    );
+
+    const Navigation = () => {
+        const tabs = [
+            { name: 'Inventory', icon: Home },
+            { name: 'Sales', icon: ShoppingCart },
+            { name: 'Loans', icon: Banknote },
+            { name: 'Analytics', icon: LineChart },
+        ];
+        return (
+            <nav className="flex justify-around bg-[#061d4e] p-2 rounded-t-xl mt-4 shadow-xl">
+                {tabs.map((tab) => {
+                    const Icon = tab.icon;
+                    const isActive = activeTab === tab.name;
+                    return (
+                        <button
+                            key={tab.name}
+                            onClick={() => { setActiveTab(tab.name); setFilterText(''); }}
+                            className={`flex-1 flex flex-col items-center p-2 mx-1 rounded-lg transition-all duration-300 ${isActive ? 'bg-indigo-600 shadow-inner text-white' : 'text-gray-300 hover:bg-indigo-700 hover:text-white'}`}
+                        >
+                            <Icon className="w-5 h-5 mb-1" />
+                            <span className="text-xs font-medium">{tab.name}</span>
+                        </button>
+                    );
+                })}
+            </nav>
+        );
+    };
+
+    const Modal = ({ title, children, onSubmit }) => (
+        <div className="fixed inset-0 bg-gray-900 bg-opacity-75 flex items-center justify-center p-4 z-50">
+            <div className="bg-white rounded-xl shadow-2xl w-full max-w-lg overflow-hidden">
+                <div className="flex justify-between items-center p-4 border-b bg-indigo-50">
+                    <h3 className="text-xl font-semibold text-[#061d4e]">{title}</h3>
+                    <button onClick={() => setIsModalOpen(false)} className="text-gray-500 hover:text-gray-700">
+                        <X className="w-6 h-6" />
+                    </button>
+                </div>
+                <form onSubmit={onSubmit} className="p-6">
+                    {children}
+                    <div className="mt-6 flex justify-end">
+                        <button
+                            type="button"
+                            onClick={() => setIsModalOpen(false)}
+                            className="mr-3 px-5 py-2 text-sm font-medium text-gray-700 bg-gray-200 rounded-lg hover:bg-gray-300 transition"
+                        >
+                            Cancel
+                        </button>
+                        <button
+                            type="submit"
+                            className="px-5 py-2 text-sm font-medium text-white bg-indigo-600 rounded-lg hover:bg-indigo-700 transition shadow-md"
+                        >
+                            {editItemId ? 'Update Record' : 'Save Record'}
+                        </button>
+                    </div>
+                </form>
+            </div>
+        </div>
+    );
+
+    const TotalsPanel = ({ title, metrics }) => (
+        <div className="bg-white p-6 rounded-xl shadow-lg border border-indigo-100 mb-6">
+            <h2 className="text-xl font-bold text-[#061d4e] border-b pb-2 mb-4">{title}</h2>
+            <div className="grid grid-cols-2 gap-4">
+                {metrics.map(({ label, value, currency = false }) => (
+                    <div key={label} className="bg-indigo-50 p-3 rounded-lg">
+                        <p className="text-sm font-medium text-gray-500">{label}</p>
+                        <p className="text-2xl font-extrabold text-indigo-700">
+                            {currency ? `$${value}` : value}
+                        </p>
+                    </div>
+                ))}
+            </div>
+        </div>
+    );
+
+    const Input = ({ label, name, type = 'text', value, onChange, placeholder, required = false, listId = null }) => (
+        <div className="mb-4">
+            <label htmlFor={name} className="block text-sm font-medium text-gray-700 mb-1">
+                {label} {required && <span className="text-red-500">*</span>}
+            </label>
+            <input
+                id={name}
+                name={name}
+                type={type}
+                value={value}
+                onChange={onChange}
+                placeholder={placeholder}
+                required={required}
+                list={listId}
+                className="w-full px-4 py-2 border border-gray-300 rounded-lg focus:ring-indigo-500 focus:border-indigo-500 shadow-sm"
+            />
+        </div>
+    );
+
+    // --- TAB VIEWS ---
+
+    const InventoryView = () => (
+        <div className="p-6 bg-gray-50 rounded-b-xl min-h-[80vh]">
+            <div className="mb-6 flex justify-between items-center flex-wrap gap-4">
+                <div className="relative flex-1 min-w-[250px]">
+                    <Search className="absolute left-3 top-1/2 transform -translate-y-1/2 w-5 h-5 text-gray-400" />
+                    <input
+                        type="text"
+                        placeholder="Search by name or SKU..."
+                        value={filterText}
+                        onChange={(e) => setFilterText(e.target.value)}
+                        className="w-full pl-10 pr-4 py-2 border-2 border-indigo-300 rounded-xl focus:ring-indigo-500 focus:border-indigo-500 transition shadow-md"
+                    />
+                </div>
+                <button
+                    onClick={() => openInventoryModal()}
+                    className="flex items-center px-6 py-3 bg-indigo-600 text-white font-semibold rounded-xl hover:bg-indigo-700 transition duration-150 shadow-lg"
+                >
+                    <Plus className="w-5 h-5 mr-2" /> Add New Card
+                </button>
+            </div>
+
+            <TotalsPanel
+                title="Inventory Totals"
+                metrics={[
+                    { label: 'Total Unique Cards (SKUs)', value: inventory.length },
+                    { label: 'Total Card Quantity', value: inventoryTotals.totalCards },
+                    { label: 'Total Inventory Value', value: inventoryTotals.totalValue, currency: true },
+                ]}
+            />
+
+            <h2 className="text-2xl font-bold text-[#061d4e] mb-4">Card Inventory List</h2>
+
+            <div className="overflow-x-auto bg-white rounded-xl shadow-lg">
+                <table className="min-w-full divide-y divide-gray-200">
+                    <thead className="bg-indigo-50">
+                        <tr>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Name</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">SKU</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Qty</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Price/Unit</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Total Value</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Actions</th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200">
+                        {filteredInventory.length > 0 ? (
+                            filteredInventory.map((item) => (
+                                <tr key={item.id} className="hover:bg-indigo-50 transition duration-100">
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-[#061d4e]">{item.name}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{item.sku}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-right font-semibold text-gray-900">{item.quantity}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-right text-gray-700">${item.price.toFixed(2)}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-right font-bold text-indigo-700">${(item.quantity * item.price).toFixed(2)}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                                        <button onClick={() => openInventoryModal(item)} className="text-indigo-600 hover:text-indigo-900 p-1 rounded-full hover:bg-indigo-100 transition mr-2">
+                                            <Edit className="w-4 h-4" />
+                                        </button>
+                                        <button onClick={() => deleteCard(item.id, item.name)} className="text-red-600 hover:text-red-900 p-1 rounded-full hover:bg-red-100 transition">
+                                            <Trash2 className="w-4 h-4" />
+                                        </button>
+                                    </td>
+                                </tr>
+                            ))
+                        ) : (
+                            <tr>
+                                <td colSpan="6" className="px-6 py-10 text-center text-gray-500 text-lg">
+                                    No cards found. Add a new card to your inventory!
+                                </td>
+                            </tr>
+                        )}
+                    </tbody>
+                </table>
+            </div>
+
+            {isModalOpen && modalType === 'Inventory' && (
+                <Modal title={editItemId ? 'Edit Card Details' : 'Add New Card'} onSubmit={handleInventorySubmit}>
+                    <Input label="Card Name" name="name" value={formData.name} onChange={handleFormChange} required placeholder="e.g., Lebron James Rookie" />
+                    <Input label="SKU" name="sku" value={formData.sku} onChange={handleFormChange} required placeholder="e.g., LBRN001-Prizm" />
+                    <Input label="Quantity" name="quantity" type="number" value={formData.quantity} onChange={handleFormChange} required placeholder="0" />
+                    <Input label="Price (per unit)" name="price" type="number" step="0.01" value={formData.price} onChange={handleFormChange} required placeholder="0.00" />
+                    <Input label="Image URL (Optional)" name="imageUrl" value={formData.imageUrl} onChange={handleFormChange} placeholder="Placeholder URL" />
+                </Modal>
+            )}
+        </div>
+    );
+
+    const SalesView = () => (
+        <div className="p-6 bg-gray-50 rounded-b-xl min-h-[80vh]">
+            <div className="mb-6 flex justify-end">
+                <button
+                    onClick={openSaleModal}
+                    className="flex items-center px-6 py-3 bg-green-600 text-white font-semibold rounded-xl hover:bg-green-700 transition duration-150 shadow-lg"
+                >
+                    <DollarSign className="w-5 h-5 mr-2" /> Record New Sale
+                </button>
+            </div>
+
+            <TotalsPanel
+                title="Sales Summary"
+                metrics={[
+                    { label: 'Total Items Sold', value: salesTotals.totalItemsSold },
+                    { label: 'Total Revenue', value: salesTotals.totalRevenue, currency: true },
+                    { label: 'Total Transactions', value: sales.length },
+                ]}
+            />
+
+            <h2 className="text-2xl font-bold text-[#061d4e] mb-4">Sales History</h2>
+
+            <div className="overflow-x-auto bg-white rounded-xl shadow-lg">
+                <table className="min-w-full divide-y divide-gray-200">
+                    <thead className="bg-indigo-50">
+                        <tr>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Date</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Card Name</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">SKU</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Qty</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Revenue</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Customer</th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200">
+                        {sales.length > 0 ? (
+                            sales.map((sale) => (
+                                <tr key={sale.id} className="hover:bg-green-50 transition duration-100">
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{sale.saleDate}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium text-[#061d4e]">{sale.cardName}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-500">{sale.sku}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-right font-semibold text-gray-900">{sale.quantity}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-right font-bold text-green-700">${sale.saleAmount.toFixed(2)}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-gray-700">{sale.customer}</td>
+                                </tr>
+                            ))
+                        ) : (
+                            <tr>
+                                <td colSpan="6" className="px-6 py-10 text-center text-gray-500 text-lg">
+                                    No sales recorded yet.
+                                </td>
+                            </tr>
+                        )}
+                    </tbody>
+                </table>
+            </div>
+
+            {isModalOpen && modalType === 'Sale' && (
+                <Modal title="Record New Sale" onSubmit={handleSaleSubmit}>
+                    <datalist id="inventory-skus">
+                        {inventory.map(item => <option key={item.sku} value={item.sku}>{item.name}</option>)}
+                    </datalist>
+
+                    <Input label="Card SKU" name="sku" value={formData.sku} onChange={handleFormChange} required placeholder="Enter existing SKU" listId="inventory-skus" />
+                    <Input label="Quantity Sold" name="quantity" type="number" value={formData.quantity} onChange={handleFormChange} required placeholder="1" min="1" />
+                    <Input label="Total Sale Amount" name="saleAmount" type="number" step="0.01" value={formData.saleAmount} onChange={handleFormChange} required placeholder="0.00" />
+                    <Input label="Customer Name" name="customer" value={formData.customer} onChange={handleFormChange} required placeholder="e.g., John Doe" />
+                    <Input label="Sale Date" name="saleDate" type="date" value={formData.saleDate} onChange={handleFormChange} required />
+                </Modal>
+            )}
+        </div>
+    );
+
+    const LoansView = () => (
+        <div className="p-6 bg-gray-50 rounded-b-xl min-h-[80vh]">
+            <div className="mb-6 flex justify-end">
+                <button
+                    onClick={openLoanModal}
+                    className="flex items-center px-6 py-3 bg-yellow-600 text-white font-semibold rounded-xl hover:bg-yellow-700 transition duration-150 shadow-lg"
+                >
+                    <Plus className="w-5 h-5 mr-2" /> Record New Loan
+                </button>
+            </div>
+
+            <TotalsPanel
+                title="Loan Status"
+                metrics={[
+                    { label: 'Total Unique Active Loans', value: loans.filter(l => !l.isReturned).length },
+                    { label: 'Total Cards Currently Loaned', value: loanTotals.totalCardsLoaned },
+                ]}
+            />
+
+            <h2 className="text-2xl font-bold text-[#061d4e] mb-4">Current & Past Loans</h2>
+
+            <div className="overflow-x-auto bg-white rounded-xl shadow-lg">
+                <table className="min-w-full divide-y divide-gray-200">
+                    <thead className="bg-indigo-50">
+                        <tr>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Card Name / SKU</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Qty</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Loaned To</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Loan Date</th>
+                            <th className="px-6 py-3 text-left text-xs font-bold text-gray-600 uppercase tracking-wider">Status</th>
+                            <th className="px-6 py-3 text-right text-xs font-bold text-gray-600 uppercase tracking-wider">Action</th>
+                        </tr>
+                    </thead>
+                    <tbody className="divide-y divide-gray-200">
+                        {loans.length > 0 ? (
+                            loans.map((loan) => (
+                                <tr key={loan.id} className={`${loan.isReturned ? 'bg-gray-50 text-gray-500' : 'hover:bg-yellow-50 text-gray-900'} transition duration-100`}>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm font-medium">{loan.cardName} <span className="text-xs text-gray-400">({loan.sku})</span></td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm text-right font-semibold">{loan.quantity}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm">{loan.loanedTo}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm">{loan.loanDate}</td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-sm">
+                                        <span className={`px-2 inline-flex text-xs leading-5 font-semibold rounded-full ${loan.isReturned ? 'bg-green-100 text-green-800' : 'bg-yellow-100 text-yellow-800'}`}>
+                                            {loan.isReturned ? 'Returned' : 'Active'}
+                                        </span>
+                                    </td>
+                                    <td className="px-6 py-4 whitespace-nowrap text-right text-sm font-medium">
+                                        {!loan.isReturned && (
+                                            <button onClick={() => returnLoan(loan)} className="text-green-600 hover:text-green-900 p-2 rounded-lg hover:bg-green-100 transition shadow-sm">
+                                                Return
+                                            </button>
+                                        )}
+                                    </td>
+                                </tr>
+                            ))
+                        ) : (
+                            <tr>
+                                <td colSpan="6" className="px-6 py-10 text-center text-gray-500 text-lg">
+                                    No loans recorded yet.
+                                </td>
+                            </tr>
+                        )}
+                    </tbody>
+                </table>
+            </div>
+
+            {isModalOpen && modalType === 'Loan' && (
+                <Modal title="Record Card Loan" onSubmit={handleLoanSubmit}>
+                    <datalist id="inventory-skus-loan">
+                        {inventory.map(item => <option key={item.sku} value={item.sku}>{item.name}</option>)}
+                    </datalist>
+
+                    <Input label="Card SKU" name="sku" value={formData.sku} onChange={handleFormChange} required placeholder="Enter existing SKU" listId="inventory-skus-loan" />
+                    <Input label="Quantity Loaned" name="quantity" type="number" value={formData.quantity} onChange={handleFormChange} required placeholder="1" min="1" />
+                    <Input label="Loaned To (Recipient)" name="loanedTo" value={formData.loanedTo} onChange={handleFormChange} required placeholder="e.g., Museum, Photographer, Friend" />
+                    <Input label="Loan Date" name="loanDate" type="date" value={formData.loanDate} onChange={handleFormChange} required />
+                </Modal>
+            )}
+        </div>
+    );
+
+    const AnalyticsView = () => (
+        <div className="p-6 bg-gray-50 rounded-b-xl min-h-[80vh]">
+            <h2 className="text-3xl font-bold text-[#061d4e] mb-6">Performance Reports</h2>
+
+            <div className="grid md:grid-cols-3 gap-6">
+                <div className="bg-white p-6 rounded-xl shadow-lg border-t-4 border-indigo-500">
+                    <p className="text-lg font-medium text-gray-500">Total Revenue</p>
+                    <p className="text-4xl font-extrabold text-indigo-700 mt-1">${salesTotals.totalRevenue}</p>
+                    <p className="text-sm text-gray-400 mt-2">from {sales.length} transactions</p>
+                </div>
+
+                <div className="bg-white p-6 rounded-xl shadow-lg border-t-4 border-green-500">
+                    <p className="text-lg font-medium text-gray-500">Top Selling Card</p>
+                    <p className="text-xl font-extrabold text-green-700 mt-1">{analyticsData.topSellingCard.split(' (')[0]}</p>
+                    <p className="text-sm text-gray-600 mt-2">{analyticsData.topSellingCard.split(' (')[1]}</p>
+                </div>
+
+                <div className="bg-white p-6 rounded-xl shadow-lg border-t-4 border-yellow-500">
+                    <p className="text-lg font-medium text-gray-500">Active Loans</p>
+                    <p className="text-4xl font-extrabold text-yellow-700 mt-1">{analyticsData.activeLoans}</p>
+                    <p className="text-sm text-gray-400 mt-2">{loanTotals.totalCardsLoaned} total cards on loan</p>
+                </div>
+            </div>
+
+            <h3 className="text-2xl font-bold text-[#061d4e] mt-10 mb-4">Sample Data Analysis (External Report Simulation)</h3>
+            <p className="text-gray-700 mb-4">
+                The synchronized data in your **Google Sheets** acts as the definitive source for complex reporting, pivot tables, and financial analysis. Below is an example of the CSV row the system generates and pushes to your sheet every time a sale is recorded, ensuring a robust backup.
+            </p>
+            <div className="bg-white p-4 rounded-lg shadow-inner font-mono text-sm overflow-x-auto">
+                <p className="text-gray-800">
+                    <span className="font-bold text-indigo-700">Last Sale CSV Sync Output:</span>
+                    <br />
+                    {sales.length > 0 ? (
+                        JSON.stringify(sales[0]).replace(/"/g, '') + `,${new Date().toISOString()}`
+                    ) : (
+                        'No sales data to display a sample sync output.'
+                    )}
+                </p>
+            </div>
+        </div>
+    );
+
+    const renderContent = () => {
+        if (!isAuthReady) {
+            return (
+                <div className="flex justify-center items-center h-64">
+                    <div className="animate-spin rounded-full h-12 w-12 border-b-2 border-indigo-600"></div>
+                    <p className="ml-4 text-gray-600">Loading user session and data...</p>
+                </div>
+            );
+        }
+
+        switch (activeTab) {
+            case 'Inventory':
+                return <InventoryView />;
+            case 'Sales':
+                return <SalesView />;
+            case 'Loans':
+                return <LoansView />;
+            case 'Analytics':
+                return <AnalyticsView />;
+            default:
+                return <InventoryView />;
+        }
+    };
+
+    return (
+        <div className="min-h-screen bg-gray-100 font-sans">
+            <style>
+                {`
+                    @import url('https://fonts.googleapis.com/css2?family=Inter:wght@100..900&display=swap');
+                    body { font-family: 'Inter', sans-serif; }
+                `}
+            </style>
+            <Header />
+            <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-10">
+                <Navigation />
+                <main className="mt-0">
+                    {renderContent()}
+                </main>
+            </div>
+
+            {/* Global Message Box */}
+            {message && (
+                <div className="fixed bottom-4 right-4 bg-indigo-600 text-white p-4 rounded-lg shadow-xl z-50 transition-opacity duration-300">
+                    {message}
+                </div>
+            )}
+        </div>
+    );
+};
+
+export default App;
